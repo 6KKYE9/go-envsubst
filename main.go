@@ -9,29 +9,47 @@ import (
 	"strings"
 )
 
-// 把 ${VAR} 或 $VAR 替换成环境变量的值，没有就留空
-func subst(text string, env map[string]string) string {
-	re := regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)`)
+// 把 ${VAR} / $VAR 替换成环境变量的值
+// 支持 ${VAR:-默认值} 写法：变量没设就填默认值
+// strict 为 true 时遇到没设也没默认值的变量就记一笔缺失
+func subst(text string, env map[string]string, strict bool, missing *[]string) string {
+	re := regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(:-([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)`)
 	return re.ReplaceAllStringFunc(text, func(m string) string {
-		var name string
+		var name, def string
+		hasDef := false
 		if strings.HasPrefix(m, "${") {
-			name = m[2 : len(m)-1]
+			inner := m[2 : len(m)-1]
+			if i := strings.Index(inner, ":-"); i >= 0 {
+				name = inner[:i]
+				def = inner[i+2:]
+				hasDef = true
+			} else {
+				name = inner
+			}
 		} else {
 			name = m[1:]
 		}
 		if v, ok := env[name]; ok {
 			return v
 		}
+		if hasDef {
+			return def
+		}
+		if strict && missing != nil {
+			*missing = append(*missing, name)
+		}
 		return ""
 	})
 }
 
 func main() {
+	outPath := flag.String("o", "", "结果写到这个文件，不给就打到标准输出")
+	strict := flag.Bool("strict", false, "遇到没设置也没默认值的变量时当作错误")
 	flag.Parse()
+
 	env := map[string]string{}
-	// 允许 -e KEY=VAL 预设变量，覆盖环境
-	defs := flag.Args()
-	for _, d := range defs {
+	// 允许 -e KEY=VAL 预设变量（位置参数形式），覆盖环境
+	for _, d := range flag.Args() {
 		if i := strings.Index(d, "="); i > 0 {
 			env[d[:i]] = d[i+1:]
 		}
@@ -46,9 +64,28 @@ func main() {
 		}
 	}
 
+	var missing []string
+	var b strings.Builder
 	sc := bufio.NewScanner(os.Stdin)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for sc.Scan() {
-		fmt.Println(subst(sc.Text(), env))
+		b.WriteString(subst(sc.Text(), env, *strict, &missing))
+		b.WriteByte('\n')
 	}
+	result := b.String()
+
+	if *strict && len(missing) > 0 {
+		fmt.Fprintf(os.Stderr, "以下变量没设置也没给默认值: %v\n", missing)
+		os.Exit(1)
+	}
+
+	if *outPath != "" {
+		if err := os.WriteFile(*outPath, []byte(result), 0644); err != nil {
+			fmt.Fprintf(os.Stderr, "写文件失败: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("已写入 %s\n", *outPath)
+		return
+	}
+	fmt.Print(result)
 }
