@@ -45,16 +45,21 @@ func subst(text string, env map[string]string, strict bool, missing *[]string) s
 func main() {
 	outPath := flag.String("o", "", "结果写到这个文件，不给就打到标准输出")
 	strict := flag.Bool("strict", false, "遇到没设置也没默认值的变量时当作错误")
+	envFile := flag.String("D", "", "从一个 .env 格式文件批量载入变量（KEY=VAL 每行一个），可被 -e 覆盖")
 	flag.Parse()
 
 	env := map[string]string{}
-	// 允许 -e KEY=VAL 预设变量（位置参数形式），覆盖环境
+	// 先载入 .env 文件（如果给了）
+	if *envFile != "" {
+		loadEnvFile(*envFile, env)
+	}
+	// 允许 -e KEY=VAL 预设变量（位置参数形式），覆盖环境和文件
 	for _, d := range flag.Args() {
 		if i := strings.Index(d, "="); i > 0 {
 			env[d[:i]] = d[i+1:]
 		}
 	}
-	// 环境里的变量也能用，预设的优先
+	// 环境里的变量也能用，文件/预设的优先
 	for _, kv := range os.Environ() {
 		if i := strings.Index(kv, "="); i > 0 {
 			k := kv[:i]
@@ -72,6 +77,10 @@ func main() {
 		b.WriteString(subst(sc.Text(), env, *strict, &missing))
 		b.WriteByte('\n')
 	}
+	if err := sc.Err(); err != nil {
+		fmt.Fprintf(os.Stderr, "读输入出错: %v\n", err)
+		os.Exit(1)
+	}
 	result := b.String()
 
 	if *strict && len(missing) > 0 {
@@ -88,4 +97,22 @@ func main() {
 		return
 	}
 	fmt.Print(result)
+}
+
+// loadEnvFile 从 .env 格式文件读变量，跳过空行和 # 注释
+func loadEnvFile(path string, env map[string]string) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "读 .env 失败: %v\n", err)
+		os.Exit(1)
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if i := strings.Index(line, "="); i > 0 {
+			env[line[:i]] = line[i+1:]
+		}
+	}
 }
