@@ -5,114 +5,116 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"regexp"
 	"strings"
 )
 
-// 把 ${VAR} / $VAR 替换成环境变量的值
-// 支持 ${VAR:-默认值} 写法：变量没设就填默认值
-// strict 为 true 时遇到没设也没默认值的变量就记一笔缺失
-func subst(text string, env map[string]string, strict bool, missing *[]string) string {
-	re := regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(:-([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)`)
-	return re.ReplaceAllStringFunc(text, func(m string) string {
-		var name, def string
-		hasDef := false
-		if strings.HasPrefix(m, "${") {
-			inner := m[2 : len(m)-1]
-			if i := strings.Index(inner, ":-"); i >= 0 {
-				name = inner[:i]
-				def = inner[i+2:]
-				hasDef = true
-			} else {
-				name = inner
-			}
-		} else {
-			name = m[1:]
-		}
-		if v, ok := env[name]; ok {
-			return v
-		}
-		if hasDef {
-			return def
-		}
-		if strict && missing != nil {
-			*missing = append(*missing, name)
-		}
-		return ""
-	})
-}
+// envFlag 支持同一个 -env 多次写。
+type envFlag struct{ pairs []string }
+
+func (e *envFlag) String() string     { return strings.Join(e.pairs, ",") }
+func (e *envFlag) Set(v string) error { e.pairs = append(e.pairs, v); return nil }
 
 func main() {
-	outPath := flag.String("o", "", "结果写到这个文件，不给就打到标准输出")
-	strict := flag.Bool("strict", false, "遇到没设置也没默认值的变量时当作错误")
-	envFile := flag.String("D", "", "从一个 .env 格式文件批量载入变量（KEY=VAL 每行一个），可被 -e 覆盖")
+	var envPairs envFlag
+	missing := flag.String("missing", "keep", "变量缺失时策略: keep(原样) / empty(置空) / error(报错)")
+	listVars := flag.Bool("list", false, "只列出文本里用到的变量名，不做替换")
+	dotEnv := flag.String("D", "", "从 .env 格式文件批量载入变量，KEY=VAL 每行一个")
+	outFile := flag.String("o", "", "结果写到文件，不给就打到标准输出")
+	strict := flag.Bool("strict", false, "遇到没设置也没默认值的变量就报错（等同 -missing=error）")
+	flag.Var(&envPairs, "env", "额外注入的环境变量，格式 KEY=VAL，可多次")
 	flag.Parse()
 
-	env := map[string]string{}
-	// 先载入 .env 文件（如果给了）
-	if *envFile != "" {
-		loadEnvFile(*envFile, env)
+	env := currentEnv()
+	if *dotEnv != "" {
+		loadDotEnv(*dotEnv, env)
 	}
-	// 允许 -e KEY=VAL 预设变量（位置参数形式），覆盖环境和文件
-	for _, d := range flag.Args() {
-		if i := strings.Index(d, "="); i > 0 {
-			env[d[:i]] = d[i+1:]
+	for _, p := range envPairs.pairs {
+		k, v, err := parseEnvPair(p)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
 		}
-	}
-	// 环境里的变量也能用，文件/预设的优先
-	for _, kv := range os.Environ() {
-		if i := strings.Index(kv, "="); i > 0 {
-			k := kv[:i]
-			if _, ok := env[k]; !ok {
-				env[k] = kv[i+1:]
-			}
-		}
+		env[k] = v
 	}
 
-	var missing []string
-	var b strings.Builder
-	sc := bufio.NewScanner(os.Stdin)
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for sc.Scan() {
-		b.WriteString(subst(sc.Text(), env, *strict, &missing))
-		b.WriteByte('\n')
+	var strategy Missing
+	switch *missing {
+	case "keep":
+		strategy = Keep
+	case "empty":
+		strategy = Empty
+	case "error":
+		strategy = Error
+	default:
+		fmt.Fprintf(os.Stderr, "unknown -missing value: %s\n", *missing)
+		os.Exit(2)
 	}
-	if err := sc.Err(); err != nil {
-		fmt.Fprintf(os.Stderr, "读输入出错: %v\n", err)
-		os.Exit(1)
-	}
-	result := b.String()
-
-	if *strict && len(missing) > 0 {
-		fmt.Fprintf(os.Stderr, "以下变量没设置也没给默认值: %v\n", missing)
-		os.Exit(1)
+	if *strict {
+		strategy = Error
 	}
 
-	if *outPath != "" {
-		if err := os.WriteFile(*outPath, []byte(result), 0644); err != nil {
-			fmt.Fprintf(os.Stderr, "写文件失败: %v\n", err)
-			os.Exit(1)
+	// 文本来源：管道、文件名、或者直接跟在参数里的字符串。
+	var text string
+	if *listVars || flag.NArg() > 0 {
+		if flag.NArg() > 0 {
+			text = flag.Arg(0)
+		} else {
+			text = readStdin()
 		}
-		fmt.Printf("已写入 %s\n", *outPath)
+	} else {
+		text = readStdin()
+	}
+
+	if *listVars {
+		for _, v := range CollectVars(text) {
+			fmt.Println(v)
+		}
 		return
 	}
-	fmt.Print(result)
+
+	s := New(env, strategy)
+	out, err := s.Render(text)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	if *outFile != "" {
+		if err := os.WriteFile(*outFile, []byte(out), 0644); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	fmt.Print(out)
 }
 
-// loadEnvFile 从 .env 格式文件读变量，跳过空行和 # 注释
-func loadEnvFile(path string, env map[string]string) {
+// loadDotEnv 读 .env 格式文件：跳过空行和 # 注释，KEY=VAL 载入 map。
+func loadDotEnv(path string, env map[string]string) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "读 .env 失败: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
 	}
 	for _, line := range strings.Split(string(data), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		if i := strings.Index(line, "="); i > 0 {
-			env[line[:i]] = line[i+1:]
+		k, v, ok := strings.Cut(line, "=")
+		if !ok || k == "" {
+			continue
 		}
+		env[strings.TrimSpace(k)] = strings.TrimSpace(v)
 	}
+}
+
+func readStdin() string {
+	sc := bufio.NewScanner(os.Stdin)
+	sc.Buffer(make([]byte, 1024*1024), 1024*1024)
+	var b []byte
+	for sc.Scan() {
+		b = append(b, sc.Bytes()...)
+		b = append(b, '\n')
+	}
+	return string(b)
 }

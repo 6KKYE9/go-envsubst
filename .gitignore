@@ -1,5 +1,4 @@
-﻿# 编译产物
-*.exe
-# 临时文件
+﻿*.exe
+*.test
+_x.exe
 _*.txt
-*.tmp
